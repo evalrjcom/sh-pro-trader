@@ -16,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 1_700_000_000
-FOOTER = b"h/l  +/-  i  v  r  q"
+FOOTER = b"h/l  +/-  i  v  0  r  q"
 
 
 def coinbase(*candles, elapsed="0.250000"):
@@ -89,6 +89,14 @@ class TraderTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BTC-USD  1m  coinbase  102", result.stdout)
         self.assertIn("+2.00%", result.stdout)
+
+    def test_ascii_chart_shows_selected_close_guide(self):
+        self.env["TRADER_ASCII"] = "1"
+        self.scenario(coinbase=[coinbase((BASE, 100), (BASE+300, 110))])
+        result = self.trader("crypto", "BTC-USD", "5m", "coinbase")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.isascii())
+        self.assertRegex(result.stdout, r"110 >[.#x|]+")
 
     def test_rejects_multiple_documents_and_redirect(self):
         good = coinbase((BASE, 100))["body"]
@@ -219,6 +227,8 @@ class TraderTests(unittest.TestCase):
         self.assertIn(b"coinbase  100", frame(b"r"))
         self.assertIn(b"coinbase  110", frame(b"l"))
         self.assertIn(b"coinbase  120", frame(b"l"))
+        self.assertIn(b"coinbase  110", frame(b"h"))
+        self.assertIn(b"coinbase  120", frame(b"0"))
         failed = frame(b"r")
         self.assertIn(b"Stale (last fetch", failed)
         self.assertIn(b"coinbase  120", failed)

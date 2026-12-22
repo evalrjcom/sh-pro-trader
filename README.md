@@ -31,6 +31,7 @@ NO_COLOR=1 ./trader.sh crypto BTC-USD 5m coinbase --once
 | `+` / `-` | Show fewer / more candles |
 | `i` | Toggle the 20-candle moving average |
 | `v` | Toggle relative volume |
+| `0` | Jump to the latest candle |
 | `r` | Refresh candles now |
 | `q` | Quit |
 
@@ -46,7 +47,10 @@ its last successful data and marks it stale.
 `--once`, non-interactive use, or `TERM=dumb` prints a single chart. Green solid
 candles closed at or above the open. Red shaded candles closed below the open.
 A question mark in the volume row indicates an unavailable value. Each candle
-occupies one column, so gaps in trading time are compressed.
+occupies one column, so gaps in trading time are compressed. The dotted
+horizontal guide and `>` on the price axis identify the selected candle’s
+close. Set `NO_COLOR=1` for monochrome output or `TRADER_ASCII=1` for ASCII
+chart glyphs.
 
 ## Feeds and latency
 

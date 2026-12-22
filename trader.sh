@@ -126,12 +126,23 @@ render_chart() {
     IFS= read -r -d '' program <<'TRADER_AWK' || :
 BEGIN {
     status=ENVIRON["TRADER_CHART_STATUS"]
+    # Keep diagnostic text from changing terminal state.
+    gsub(/[[:cntrl:]]/, " ", status)
+    ascii=ENVIRON["TRADER_ASCII"]=="1"
+    rising=ascii ? "#" : "█"
+    falling=ascii ? "x" : "▓"
+    wick=ascii ? "|" : "│"
+    sma_mark=ascii ? "*" : "•"
+    grid_mark=ascii ? "-" : "┄"
+    guide=ascii ? "." : "·"
+    split(ascii ? ". : - = + * # @" : "▁ ▂ ▃ ▄ ▅ ▆ ▇ █",blocks," ")
     if (color) {
         up="\033[38;5;43m"
         down="\033[38;5;203m"
         average="\033[38;5;221m"
         muted="\033[38;5;245m"
         reset="\033[0m"
+        highlight="\033[1;36m"
     }
 }
 {
@@ -226,24 +237,27 @@ END {
         ink[n]=closing[n]>=open[n] ? up : down
         if (sma && (n in ma)) maline[n]=level(ma[n])
     }
+    # Give the selected close its own axis label and reference row.
+    selected_row=level(closing[last])
     tick=int((height-1)/4)
     if (tick<1) tick=1
     for (r=0; r<height; r++) {
         grid=r%tick==0 || r==height-1
-        printf "%s%s %s%s",muted,grid ? axis(ceiling-r*(ceiling-floor)/(height-1)) : sprintf("%14s",""), grid ? "+" : "|",reset
+        if (r==selected_row) printf "%s%s >%s",highlight,axis(closing[last]),reset
+        else printf "%s%s %s%s",muted,grid ? axis(ceiling-r*(ceiling-floor)/(height-1)) : sprintf("%14s",""), grid ? "+" : "|",reset
         for (n=first; n<=last; n++) {
             if (r>=bodytop[n] && r<=bodybottom[n])
-                printf "%s%s%s",ink[n],(closing[n]>=open[n] ? "█" : "▓"),reset
-            else if (r>=top[n] && r<=bottom[n]) printf "%s│%s",ink[n],reset
-            else if ((n in maline) && r==maline[n]) printf "%s•%s",average,reset
-            else printf "%s%s%s",muted,grid ? "┄" : " ",reset
+                printf "%s%s%s",ink[n],(closing[n]>=open[n] ? rising : falling),reset
+            else if (r>=top[n] && r<=bottom[n]) printf "%s%s%s",ink[n],wick,reset
+            else if ((n in maline) && r==maline[n]) printf "%s%s%s",average,sma_mark,reset
+            else if (r==selected_row) printf "%s%s%s",highlight,guide,reset
+            else printf "%s%s%s",muted,grid ? grid_mark : " ",reset
         }
         printf "\n"
     }
     if (volume) {
         # Unknown volume gets a marker instead of being shown as zero.
         printf "%14s  ",volume_known ? "Volume" : "Volume n/a"
-        split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █",blocks," ")
         for (n=first; n<=last; n++) {
             v=maxvol && vol[n]+0>0 ? int(7*vol[n]/maxvol)+1 : 0
             printf "%s%s%s",ink[n],vol[n]=="-" ? "?" : (v ? blocks[v] : " "),reset
@@ -277,8 +291,9 @@ Crypto intervals: 1m 5m 15m 1h 1d (default 5m)
 Crypto symbols: BTC, BTCUSD or BTC-USD. Use BASE-QUOTE for other quotes.
 Exchanges: coinbase, kraken, bitstamp, auto (default)
 Benchmark defaults: BTC-USD, 5m; five requests per exchange
-Chart keys: h/l older/newer, +/- zoom, i SMA, v volume, r refresh, q quit
-Set NO_COLOR=1 for plain output. Charts refresh every 30 seconds.
+Chart keys: h/l older/newer, +/- zoom, i SMA, v volume, 0 latest, r refresh, q quit
+Set NO_COLOR=1 for monochrome or TRADER_ASCII=1 for ASCII glyphs.
+Charts refresh every 30 seconds.
 HELP
 }
 
@@ -443,10 +458,10 @@ while :; do
             break
         fi
         printf '\033[H\033[2J%s\n' "$frame" || exit 1
-        if (( cols >= 63 )); then
-            printf 'h/l History   +/- Zoom   i SMA   v Volume   r Refresh   q Quit'
-        elif (( cols >= 19 )); then
-            printf 'h/l  +/-  i  v  r  q'
+        if (( cols >= 79 )); then
+            printf '[h/l] History  [+/-] Zoom  [i] SMA  [v] Vol  [0] Latest  [r] Refresh  [q] Quit'
+        elif (( cols >= 24 )); then
+            printf 'h/l  +/-  i  v  0  r  q'
         fi
         previous_view=$view
     fi
@@ -455,6 +470,7 @@ while :; do
     if IFS= read -rsn1 -t 1 key; then
         case $key in
             q|Q) break ;;
+            0) offset=0 ;;
             h) (( offset < candle_count - 1 )) && ((offset+=1)) ;;
             l) (( offset > 0 )) && ((offset-=1)) ;;
             +|=)
