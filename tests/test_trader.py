@@ -199,6 +199,25 @@ class TraderTests(unittest.TestCase):
 
         return master, process, frame
 
+    def test_watchlist_switches_symbol_and_interval(self):
+        self.env["TRADER_WATCHLIST"] = "ETH-USD:1h"
+        self.scenario(coinbase=[coinbase((BASE, 100)), coinbase((BASE, 200))])
+        master, process, frame = self.terminal("crypto", "BTC-USD", "5m", "coinbase")
+        self.assertIn(b"BTC-USD  5m  coinbase  100", frame())
+        self.assertIn(b"ETH-USD  1h  coinbase  200", frame(b"]"))
+        os.write(master, b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_replay_marks_price_crossing_without_fetch(self):
+        snapshot = self.tmp / "prices.tsv"
+        snapshot.write_text(f"{BASE}\t100\t100\t100\t100\t0\n"
+                            f"{BASE+60}\t100\t120\t100\t120\t0\n")
+        self.env["TRADER_REPLAY_ALERT"] = "110"
+        result = self.trader("replay", str(snapshot), "BTC-USD", "1m", "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Alert: crossed 110", result.stdout)
+        self.assertFalse((self.tmp / "coinbase").exists())
+
     def test_narrow_chart_reserves_the_last_column(self):
         self.scenario(coinbase=[{"body": [[BASE, -1e300, 1e300, 1e300, -1e300, 1e300]]}])
         master, process, frame = self.terminal(

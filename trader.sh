@@ -126,6 +126,7 @@ render_chart() {
     IFS= read -r -d '' program <<'TRADER_AWK' || :
 BEGIN {
     status=ENVIRON["TRADER_CHART_STATUS"]
+    alert=ENVIRON["TRADER_REPLAY_ALERT"]
     # Keep diagnostic text from changing terminal state.
     gsub(/[[:cntrl:]]/, " ", status)
     ascii=ENVIRON["TRADER_ASCII"]=="1"
@@ -228,6 +229,10 @@ END {
     print substr(details,1,cols)
     details=status (offset ? " | History" : " | Latest") (sma ? " | SMA 20" : "")
     # Truncate status to the terminal width.
+    if (alert!="" && last>1 &&
+        ((closing[last-1]<alert+0 && closing[last]>=alert+0) ||
+         (closing[last-1]>alert+0 && closing[last]<=alert+0)))
+        details="Alert: crossed " alert " | " details
     print substr(details,1,cols)
     for (n=first; n<=last; n++) {
         top[n]=level(high[n]); bottom[n]=level(low[n])
@@ -273,7 +278,7 @@ END {
 }
 TRADER_AWK
     # Pass status as data so awk does not interpret backslash escapes in errors.
-    TRADER_CHART_STATUS="$status" awk -v cols="$cols" -v rows="$rows" \
+    TRADER_REPLAY_ALERT="$replay_alert" TRADER_CHART_STATUS="$status" awk -v cols="$cols" -v rows="$rows" \
         -v bars="$bars" -v offset="$offset" -v sma="$sma" -v volume="$volume" \
         -v color="$color" -v symbol="$symbol" -v interval="$interval" -v exchange="$exchange" \
         "$program" "$tmp/chart"
@@ -285,6 +290,11 @@ Usage:
   ./trader.sh stock SYMBOL [INTERVAL] [--once]
   ./trader.sh crypto SYMBOL [INTERVAL] [EXCHANGE|auto] [--once]
   ./trader.sh benchmark [BASE-QUOTE] [INTERVAL]
+  ./trader.sh compare [BASE-QUOTE] [INTERVAL]
+  ./trader.sh replay FILE SYMBOL [INTERVAL] [--once]
+Set TRADER_EXPORT=1 to write normalized candles as TSV instead of a chart.
+Set TRADER_WATCHLIST=SYMBOL:INTERVAL,... and use [ / ] to switch charts.
+Set TRADER_REPLAY_ALERT to a price to mark crossings during replay.
 
 Stock intervals: 1m 5m 15m 1h 1d (default 1d)
 Crypto intervals: 1m 5m 15m 1h 1d (default 5m)
@@ -308,6 +318,9 @@ if (( $# )) && [[ ${!#} == --once ]]; then
     set -- "${@:1:$#-1}"
 fi
 case $mode in
+    replay) (( $# >= 2 && $# <= 3 )) || die "$(usage)"
+        replay_file=$1 symbol=$2 interval=${3-1d} exchange=replay
+        [[ -f $replay_file && -r $replay_file ]] || die 'Cannot read replay file.' ;;
     stock) (( $# >= 1 && $# <= 2 )) || die "$(usage)"
         symbol=$1 interval=${2-1d} exchange=yahoo ;;
     crypto) (( $# >= 1 && $# <= 3 )) || die "$(usage)"
@@ -316,12 +329,12 @@ case $mode in
             auto|coinbase|kraken|bitstamp) ;;
             *) die 'Choose coinbase, kraken, bitstamp or auto.' ;;
         esac ;;
-    benchmark) (( $# <= 2 && once == 0 )) || die "$(usage)"
+    benchmark|compare) (( $# <= 2 && once == 0 )) || die "$(usage)"
         symbol=${1-BTC-USD} interval=${2-5m} ;;
     *) die "$(usage)" ;;
 esac
 # Validate before case conversion so command substitution cannot hide a trailing newline.
-if [[ $mode == stock ]]; then
+if [[ $mode == stock || $mode == replay ]]; then
     [[ $symbol =~ ^[A-Za-z0-9^][A-Za-z0-9.^=-]{0,23}$ ]] || die 'Invalid stock symbol.'
 else
     [[ $symbol =~ ^[A-Za-z0-9]{1,12}-[A-Za-z0-9]{1,12}$ ||
@@ -340,7 +353,7 @@ for dependency in curl jq awk sort mktemp mv date rm tr; do
     command -v "$dependency" >/dev/null || die "Missing dependency: $dependency"
 done
 symbol=$(printf '%s' "$symbol" | tr '[:lower:]' '[:upper:]') || die 'Cannot normalize symbol.'
-if [[ $mode != stock && $symbol != *-* ]]; then
+if [[ $mode != stock && $mode != replay && $symbol != *-* ]]; then
     # A compact USD pair takes precedence. Use BASE-QUOTE for ambiguous symbols.
     if [[ $symbol =~ ^([A-Z0-9]{2,12})USD$ ]]; then
         symbol=${BASH_REMATCH[1]}-USD
@@ -354,13 +367,38 @@ if [[ $mode != benchmark ]]; then
         die 'An awk with strftime support is required.'
 fi
 tmp=$(mktemp -d) || die 'Cannot create a temporary workspace.'
-trap 'rm -rf -- "$tmp"' EXIT
+refresh_pid=
+cleanup() {
+    # Let a bounded curl request finish before deleting its working files.
+    if [[ -n $refresh_pid ]]; then wait "$refresh_pid" || :; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [[ $mode == benchmark ]]; then
+if [[ $mode == benchmark || $mode == compare ]]; then
     benchmark 5 || die 'Could not complete the benchmark.'
+    if [[ $mode == compare ]]; then
+        printf '%-10s %9s %5s %14s %9s %8s\n' EXCHANGE MEDIAN_MS OK CLOSE AGE_MIN GAP_BARS
+        now=$(date +%s)
+        while read -r elapsed _ venue successes; do
+            if (( successes )); then
+                awk -v venue="$venue" -v elapsed="$elapsed" -v successes="$successes" \
+                    -v now="$now" -v step="$((minutes*60))" '
+                    NR>1 && $1-previous>step { gaps+=int(($1-previous)/step)-1 }
+                    { previous=$1; close_price=$5 }
+                    END { printf "%-10s %9.1f %3s/5 %14.8g %9.1f %8d\n",
+                        venue,elapsed*1000,successes,close_price,(now-previous)/60,gaps }' "$tmp/$venue.candles"
+            else
+                printf '%-10s %9s %5s %14s %9s %8s\n' "$venue" -- 0/5 -- -- --
+            fi
+        done < "$tmp/ranked"
+        read -r _ tier _ _ < "$tmp/ranked"
+        (( tier < 2 )) || die 'No exchange returned usable candles.'
+        exit
+    fi
     printf '%-12s %10s %s\n' EXCHANGE MEDIAN_MS SUCCESS
     awk '{ median = $4 ? sprintf("%.1f", $1*1000) : "--"
            printf "%-12s %10s %s/5\n", $3, median, $4 }' "$tmp/ranked" ||
@@ -408,9 +446,9 @@ install_chart() {
     fi
 }
 
-refresh() {
+finish_refresh() {
     reason=
-    if fetch "$exchange" "$tmp/current" "$tmp/error" >/dev/null; then
+    if (( $1 == 0 )); then
         if install_chart "$tmp/current"; then
             last_success=$(date -u '+%H:%M:%S UTC') || last_success='unknown time'
             status="Fetched $last_success | REST"
@@ -424,7 +462,28 @@ refresh() {
     return 1
 }
 
-if [[ $exchange == auto ]]; then
+replay_alert=
+if [[ $mode == replay ]]; then
+    replay_alert=${TRADER_REPLAY_ALERT:-}
+    [[ -z $replay_alert || $replay_alert =~ ^-?[0-9]{1,16}([.][0-9]{1,16})?$ ]] ||
+        die 'Replay alert must be a decimal price.'
+    # Accept the same six columns written by live export. Reject malformed rows
+    # before they reach Bash timestamp arithmetic or the renderer.
+    awk -F '\t' '
+        function numeric(x) {
+            return x ~ /^-?([0-9]+([.][0-9]*)?|[.][0-9]+)([Ee][+-]?[0-9]+)?$/ &&
+                   x+0 >= -1e300 && x+0 <= 1e300
+        }
+        NF!=6 || $1 !~ /^[1-9][0-9]*$/ || $1+0<=previous ||
+        $1+0>253402300799 || !numeric($2) || !numeric($3) ||
+        !numeric($4) || !numeric($5) || ($6!="-" && (!numeric($6) || $6+0<0)) ||
+        $3+0<$2+0 || $3+0<$5+0 || $4+0>$2+0 || $4+0>$5+0 || NR>300 { exit 1 }
+        { previous=$1+0; print }
+    ' < "$replay_file" > "$tmp/replay" || die 'Invalid replay file.'
+    install_chart "$tmp/replay" || die "Invalid replay file: $reason"
+    (( once )) || offset=$((candle_count-1))
+    status='Replay | Offline'
+elif [[ $exchange == auto ]]; then
     printf 'Measuring %s candle latency...\n' "$symbol" >&2
     benchmark 3 || die 'Could not complete exchange discovery.'
     read -r _ tier exchange _ < "$tmp/ranked" || die 'Missing exchange discovery results.'
@@ -435,15 +494,78 @@ if [[ $exchange == auto ]]; then
     status="Fetched $last_success | REST"
     (( tier == 0 )) || printf 'Using %s with partial benchmark results.\n' "$exchange" >&2
 else
-    refresh || die "Unable to fetch $symbol from $exchange: $reason"
+    fetch_result=0
+    fetch "$exchange" "$tmp/current" "$tmp/error" >/dev/null || fetch_result=$?
+    finish_refresh "$fetch_result" || die "Unable to fetch $symbol from $exchange: $reason"
+fi
+
+if [[ ${TRADER_EXPORT:-0} == 1 ]]; then
+    cat "$tmp/chart"
+    exit $?
 fi
 
 color=0
 [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-dumb} != dumb ]] && color=1
 bars=60 sma=1 volume=1
-last_refresh=$SECONDS
+watch_symbols=("$symbol")
+watch_intervals=("$interval")
+watch_index=0
+if [[ $mode != replay && -n ${TRADER_WATCHLIST:-} ]]; then
+    IFS=',' read -r -a watch_entries <<< "$TRADER_WATCHLIST"
+    for entry in "${watch_entries[@]}"; do
+        [[ $entry =~ ^([A-Za-z0-9^][A-Za-z0-9.^=-]{0,23}):(1m|5m|15m|1h|1d)$ ]] ||
+            die 'Watchlist entries must use SYMBOL:INTERVAL.'
+        item=${BASH_REMATCH[1]} period=${BASH_REMATCH[2]}
+        if [[ $mode == crypto && ! $item =~ ^[A-Za-z0-9]{1,12}-[A-Za-z0-9]{1,12}$ ]]; then
+            die 'Crypto watchlist entries must use BASE-QUOTE:INTERVAL.'
+        fi
+        watch_symbols+=("$(printf '%s' "$item" | tr '[:lower:]' '[:upper:]')")
+        watch_intervals+=("$period")
+    done
+fi
+
+switch_view() {
+    local next=$(( (watch_index+$1+${#watch_symbols[@]}) % ${#watch_symbols[@]} ))
+    (( next != watch_index )) || return 0
+    local symbol=${watch_symbols[next]} interval=${watch_intervals[next]} minutes range
+    case $interval in
+        1m) minutes=1 range=1d ;;
+        5m) minutes=5 range=5d ;;
+        15m) minutes=15 range=5d ;;
+        1h) minutes=60 range=1mo ;;
+        1d) minutes=1440 range=1y ;;
+    esac
+    if [[ ! -s $tmp/view.$next ]] &&
+        ! fetch "$exchange" "$tmp/view.$next" "$tmp/error" >/dev/null; then
+        status="Watchlist unavailable | $symbol $interval"
+        return 0
+    fi
+    # Save the current view only after the target has usable data.
+    mv -- "$tmp/chart" "$tmp/view.$watch_index" || return 1
+    watch_bars[watch_index]=$bars watch_offsets[watch_index]=$offset
+    offset=0 candle_count=0
+    install_chart "$tmp/view.$next" || return 1
+    watch_index=$next
+    bars=${watch_bars[next]:-60} offset=${watch_offsets[next]:-0}
+    active_symbol=$symbol active_interval=$interval active_minutes=$minutes active_range=$range
+}
+next_refresh=$((SECONDS+30))
+retry_delay=30
 previous_view=
 while :; do
+    # The worker only writes temporary files. The UI thread publishes the chart.
+    if [[ -n $refresh_pid ]] && ! kill -0 "$refresh_pid" 2>/dev/null; then
+        fetch_result=0
+        wait "$refresh_pid" || fetch_result=$?
+        refresh_pid=
+        if finish_refresh "$fetch_result"; then
+            retry_delay=30
+        else
+            (( retry_delay < 240 )) && retry_delay=$((retry_delay*2))
+        fi
+        next_refresh=$((SECONDS+retry_delay))
+        previous_view=
+    fi
     cols=90 rows=32
     # Keep stty on the terminal input. The substitution captures stdout.
     if [[ -t 0 && -t 1 ]] && dimensions=$(stty size 2>/dev/null) &&
@@ -471,6 +593,21 @@ while :; do
         case $key in
             q|Q) break ;;
             0) offset=0 ;;
+            '['|']')
+                if [[ -z $refresh_pid ]] && (( ${#watch_symbols[@]} > 1 )); then
+                    direction=1
+                    [[ $key != '[' ]] || direction=-1
+                    active_symbol=$symbol active_interval=$interval active_minutes=$minutes active_range=$range
+                    old_view=$watch_index
+                    switch_view "$direction" || die 'Cannot switch chart.'
+                    symbol=$active_symbol interval=$active_interval minutes=$active_minutes range=$active_range
+                    if (( old_view != watch_index )); then
+                        last_success='watchlist snapshot'
+                        status='Watchlist | Refreshing'
+                        next_refresh=$SECONDS
+                    fi
+                    previous_view=
+                fi ;;
             h) (( offset < candle_count - 1 )) && ((offset+=1)) ;;
             l) (( offset > 0 )) && ((offset-=1)) ;;
             +|=)
@@ -488,9 +625,8 @@ while :; do
     elif (( $? <= 128 )); then
         break
     fi
-    if [[ $key == r ]] || (( SECONDS - last_refresh >= 30 )); then
-        refresh || :
-        previous_view=
-        last_refresh=$SECONDS
+    if [[ $mode != replay && -z $refresh_pid ]] && { [[ $key == r ]] || (( SECONDS >= next_refresh )); }; then
+        fetch "$exchange" "$tmp/current" "$tmp/error" >/dev/null &
+        refresh_pid=$!
     fi
 done

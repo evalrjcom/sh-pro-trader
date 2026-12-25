@@ -75,3 +75,26 @@ time.
 Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v` from the
 repository root. The tests use simulated HTTP responses and a Unix
 pseudoterminal, so they require Python 3 and run without market-data access.
+
+## Watchlist, replay, and feed comparison
+
+```sh
+TRADER_WATCHLIST=MSFT:1d,AAPL:1h ./trader.sh stock AAPL 1d
+TRADER_EXPORT=1 ./trader.sh crypto BTC 5m > btc.tsv
+TRADER_REPLAY_ALERT=50000 ./trader.sh replay btc.tsv BTC-USD 5m
+./trader.sh compare BTC-USD 5m
+```
+
+Use `[` and `]` to cycle through watchlist views. Each view remembers its zoom
+and history position. Crypto watchlists use the selected exchange and explicit
+pairs such as `ETH-USD:1h`. The first visit fetches the view. Cached views reopen
+immediately and refresh in the background.
+
+Replay starts at the oldest saved candle. Use `l` to step forward and `h` to
+step backward. The optional alert marks crosses of a price between consecutive
+saved closes. A forming candle can be present in a live export.
+
+The comparison reports each exchange's latest available close, candle-open age,
+and missing bars between returned candles. The closes can refer to different
+candle times. Background refresh retries after failed requests at increasing
+intervals up to four minutes. Press `r` to request an immediate retry.
